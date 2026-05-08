@@ -476,38 +476,78 @@ async fn relay_media(
 
     info!(remote_rtp = %remote_rtp, "event=relay_media_start");
 
-    // sl→rtp: read slin from slmodemd, convert to ulaw, send as RTP.
+    // sl→rtp: send a 160-byte µ-law frame to remote every 20 ms, sourced
+    // from slmodemd when audio is available, silence (0xFF) otherwise.
+    //
+    // A pure read-then-send loop deadlocks at NAT boundaries: slmodemd goes
+    // silent after dialing DTMF and waits for the far end's answer tone, the
+    // far end waits for our audio, and Telnyx (symmetric RTP latching) won't
+    // forward inbound RTP until it sees our public NAT'd source. Continuous
+    // 20 ms output guarantees the NAT pinhole and gets media flowing.
     let sl_to_rtp = async {
+        const FRAME_BYTES_ULAW: usize = 160;
+        const FRAME_BYTES_SLIN: usize = FRAME_BYTES_ULAW * 2;
+        const SILENCE_ULAW: [u8; FRAME_BYTES_ULAW] = [0xFFu8; FRAME_BYTES_ULAW];
+        const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5);
+
         let mut total: u64 = 0;
         let mut interval_bytes: u64 = 0;
         let mut frames: u64 = 0;
+        let mut silence_frames: u64 = 0;
         let mut last_report = tokio::time::Instant::now();
-        let mut buf = [0u8; 2048];
+
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut slin_buf: Vec<u8> = Vec::with_capacity(FRAME_BYTES_SLIN * 4);
         let mut residual: Option<u8> = None;
+        let mut read_buf = [0u8; 2048];
+        let mut sl_eof = false;
 
         loop {
-            let n = sl_reader
-                .read(&mut buf)
-                .await
-                .context("failed reading from slmodemd socket")?;
-            if n == 0 {
-                debug!("event=sl_to_rtp_eof, reason=slmodemd closed audio stream");
-                break;
+            tick.tick().await;
+
+            if !sl_eof {
+                match tokio::time::timeout(READ_TIMEOUT, sl_reader.read(&mut read_buf)).await {
+                    Ok(Ok(0)) => {
+                        debug!("event=sl_to_rtp_eof, reason=slmodemd closed audio stream");
+                        sl_eof = true;
+                    }
+                    Ok(Ok(n)) => {
+                        let aligned = codec::align_slin_buffer(&mut residual, &read_buf[..n]);
+                        slin_buf.extend_from_slice(&aligned);
+                    }
+                    Ok(Err(e)) => {
+                        return Err::<u64, anyhow::Error>(
+                            anyhow::Error::new(e).context("failed reading from slmodemd socket"),
+                        );
+                    }
+                    Err(_) => {
+                        // slmodemd silent this tick — fall through and emit silence.
+                    }
+                }
             }
 
-            let slin = codec::align_slin_buffer(&mut residual, &buf[..n]);
-            if slin.is_empty() {
-                continue;
-            }
+            let ulaw = if slin_buf.len() >= FRAME_BYTES_SLIN {
+                let frame_slin: Vec<u8> = slin_buf.drain(..FRAME_BYTES_SLIN).collect();
+                codec::encode_ulaw(&frame_slin)
+            } else {
+                silence_frames += 1;
+                if sl_eof && slin_buf.is_empty() {
+                    // slmodemd closed and we've drained everything — done.
+                    break;
+                }
+                SILENCE_ULAW.to_vec()
+            };
 
-            let ulaw = codec::encode_ulaw(&slin);
-            total += ulaw.len() as u64;
-            interval_bytes += ulaw.len() as u64;
-            frames += 1;
-
-            rtp_sender.send_packet(&ulaw, remote_rtp)
+            rtp_sender
+                .send_packet(&ulaw, remote_rtp)
                 .await
                 .context("failed sending RTP packet")?;
+
+            total += FRAME_BYTES_ULAW as u64;
+            interval_bytes += FRAME_BYTES_ULAW as u64;
+            frames += 1;
 
             if last_report.elapsed() >= RELAY_STATS_INTERVAL {
                 let elapsed_ms = last_report.elapsed().as_millis();
@@ -515,16 +555,18 @@ async fn relay_media(
                     direction = "sl→rtp",
                     interval_bytes,
                     interval_frames = frames,
+                    interval_silence_frames = silence_frames,
                     interval_ms = elapsed_ms,
                     total_bytes = total,
                     "event=relay_throughput"
                 );
                 interval_bytes = 0;
                 frames = 0;
+                silence_frames = 0;
                 last_report = tokio::time::Instant::now();
             }
         }
-        Result::<u64>::Ok(total)
+        Result::<u64, anyhow::Error>::Ok(total)
     };
 
     // rtp→sl: receive RTP from remote, convert ulaw to slin, write to slmodemd.
