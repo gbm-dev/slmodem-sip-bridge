@@ -38,10 +38,14 @@ const SILENCE_INTERVAL_MS: u64 = 20;
 /// to diagnose audio flow problems without flooding logs.
 const RELAY_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Safety limit on drain iterations during SIP setup. At 20 ms silence
-/// intervals, 500 iterations = 10 seconds — well beyond any SIP setup
-/// sequence. If we're still draining after this, something is stuck.
-const DRAIN_ITERATIONS_LIMIT: u32 = 500;
+/// Safety limit on drain wall-clock duration during SIP setup. The drain
+/// must outlast SIP REGISTER + INVITE + ringing time (commonly 2–4 s, up
+/// to ~10 s on slow carriers) but trip if SIP signaling truly hangs.
+///
+/// Counting iterations was unreliable: under emulators (qemu, Rosetta)
+/// slmodemd can deliver bursts that pump the read branch hundreds of
+/// times per second, exceeding any iteration cap before SIP completes.
+const DRAIN_TIMEOUT_SECS: u64 = 30;
 
 /// SSRC for our RTP stream. Fixed value is fine — we're the only sender
 /// on this RTP session, no SSRC collision possible.
@@ -330,12 +334,15 @@ where
         tokio::time::interval(std::time::Duration::from_millis(SILENCE_INTERVAL_MS));
     let mut drained_bytes: u64 = 0;
     let mut iterations: u32 = 0;
+    let started = tokio::time::Instant::now();
+    let drain_timeout = std::time::Duration::from_secs(DRAIN_TIMEOUT_SECS);
 
     loop {
-        assert!(
-            iterations < DRAIN_ITERATIONS_LIMIT,
-            "drain loop exceeded {DRAIN_ITERATIONS_LIMIT} iterations — SIP setup stuck"
-        );
+        if started.elapsed() > drain_timeout {
+            return Err(anyhow::anyhow!(
+                "drain exceeded {DRAIN_TIMEOUT_SECS}s — SIP setup stuck"
+            ));
+        }
         iterations += 1;
 
         tokio::select! {
@@ -344,6 +351,7 @@ where
                     info!(
                         drained_bytes,
                         iterations,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
                         "event=drain_during_setup_complete"
                     );
                 }
@@ -660,13 +668,12 @@ mod tests {
     }
 
     #[test]
-    fn drain_iterations_limit_covers_setup_window() {
-        // At 20ms per iteration, the limit should cover at least 5 seconds
-        // of SIP setup time.
-        let coverage_ms = DRAIN_ITERATIONS_LIMIT as u64 * SILENCE_INTERVAL_MS;
+    fn drain_timeout_covers_setup_window() {
+        // SIP REGISTER + INVITE + ringing can stretch to ~10 s on slow
+        // carriers. The drain timeout must cover the worst plausible case.
         assert!(
-            coverage_ms >= 5000,
-            "drain limit only covers {coverage_ms}ms, need at least 5000ms"
+            DRAIN_TIMEOUT_SECS >= 10,
+            "drain timeout {DRAIN_TIMEOUT_SECS}s too low for slow SIP setup"
         );
     }
 }
