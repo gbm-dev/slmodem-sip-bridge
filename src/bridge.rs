@@ -192,23 +192,32 @@ pub async fn run(cfg: Config) -> Result<()> {
                 call
             }
             Err(err) => {
-                warn!(error = %err, dial = %dial_string, "event=sip_setup_failed, returning to wait state");
-                sl_stream = read_half
-                    .reunite(write_half)
-                    .map_err(|_| anyhow::anyhow!("failed to reunite socket halves"))?;
-                continue;
+                // Returning to wait_for_dial_string here leaves slmodemd
+                // hanging — it keeps writing audio frames into the bridge
+                // socket and the modem TTY shows no result code until the
+                // host's dial timeout fires (~2 min). slmodemd is invoked
+                // per-call by `slmodemd -e`, so exiting now signals the
+                // call as complete and the modem emits NO CARRIER promptly.
+                warn!(error = %err, dial = %dial_string, "event=sip_setup_failed, exiting helper");
+                drop(read_half);
+                drop(write_half);
+                return Err(err.context("SIP setup failed; helper exiting so slmodemd reports NO CARRIER"));
             }
         };
 
         let remote_rtp = match call.remote_rtp {
             Some(addr) => addr,
             None => {
+                // Same reasoning as sip_setup_failed: exit the helper so
+                // slmodemd reports NO CARRIER instead of waiting on the
+                // modem TTY for audio that will never arrive.
                 warn!(dial = %dial_string, "event=no_remote_rtp, reason=no SDP in INVITE response");
                 sip.bye(&call).await.ok();
-                sl_stream = read_half
-                    .reunite(write_half)
-                    .map_err(|_| anyhow::anyhow!("failed to reunite socket halves"))?;
-                continue;
+                drop(read_half);
+                drop(write_half);
+                return Err(anyhow::anyhow!(
+                    "no remote RTP address in INVITE response; helper exiting"
+                ));
             }
         };
 
